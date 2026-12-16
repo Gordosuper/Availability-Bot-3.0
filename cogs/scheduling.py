@@ -1185,8 +1185,9 @@ class Scheduling(commands.Cog):
             return
 
         if ping:
-            ping_msg = await self._post_ping(interaction.channel, f"||Availability for {event} vs {name} on {formatted_date or 'no specific date'} posted! Go react!!||", enabled=ping)
-            event_data["ping_message_id"] = ping_msg.id
+            ping_msg = await self._post_ping(interaction.channel, "", enabled=ping)
+            if ping_msg:
+                event_data["ping_message_id"] = ping_msg.id
         else:
             event_data["ping_message_id"] = None
         self.save_data()
@@ -1229,10 +1230,11 @@ class Scheduling(commands.Cog):
         self.save_data()
         await interaction.followup.send("Weekly availability posted!", ephemeral=True)
         if ping:
-            ping_msg = await self._post_ping(interaction.channel, "Weekly availability posted! Go react!!", enabled=ping)
-            for data in posted:
-                data["ping_message_id"] = ping_msg.id
-            self.save_data()
+            ping_msg = await self._post_ping(interaction.channel, "", enabled=ping)
+            if ping_msg:
+                for data in posted:
+                    data["ping_message_id"] = ping_msg.id
+                self.save_data()
 
     @app_commands.command(name="availability_next_week", description="Check availability for the next week")
     @app_commands.describe(ping="Post the role ping message (default: yes)")
@@ -1257,10 +1259,11 @@ class Scheduling(commands.Cog):
             posted.append(event_data)
         self.save_data()
         if ping:
-            ping_msg = await self._post_ping(interaction.channel, "Next week's schedule is now available!", enabled=ping)
-            for data in posted:
-                data["ping_message_id"] = ping_msg.id
-            self.save_data()
+            ping_msg = await self._post_ping(interaction.channel, "", enabled=ping)
+            if ping_msg:
+                for data in posted:
+                    data["ping_message_id"] = ping_msg.id
+                self.save_data()
         await interaction.followup.send("Next week's schedule posted!", ephemeral=True)
 
     def _parse_sort_dt(self, date_str, time_str=None, year=None):
