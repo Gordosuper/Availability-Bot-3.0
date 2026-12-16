@@ -1,0 +1,8 @@
+# Runtime state files - keep server copies (do not overwrite with local stale copies)
+availability.json
+confirming.json
+daycal_config.json
+fixtures_config.json
+renewal_reminder.json
+season.json
+pin_config.json

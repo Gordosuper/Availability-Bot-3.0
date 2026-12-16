@@ -1,0 +1,25 @@
+# Runtime bot state (keep local/on host, not in git)
+availability.json
+confirming.json
+daycal_config.json
+fixtures_config.json
+renewal_reminder.json
+season.json
+pin_config.json
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Local environment / secrets
+.env
+.venv/
+venv/
+
+# OS / editor
+.DS_Store
+.vscode/
+
+# Old local env folder
+ActualBOTenv/
