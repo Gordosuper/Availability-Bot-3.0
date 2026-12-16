@@ -78,6 +78,7 @@ class General(commands.Cog):
 
         # Admin
         embed.add_field(name="⚙️ Admin", value=(
+            "`/config [key] [value]` - View/update bot settings (token hidden).\n"
             "`/reload [cog]` - Reload a specific Cog module.\n"
             "`/sync_commands` - Force a slash-command sync if commands are missing.\n"
             "`/debug_daycal_test` - Simulate a day change for DayCal testing."

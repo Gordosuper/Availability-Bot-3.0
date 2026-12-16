@@ -42,6 +42,7 @@ Built with `discord.py` and slash commands.
 ### Fun / admin
 - `/random_pin` - Show a random pinned message from configured channels.
 - `/pin_channel add|remove|list|clear` - Manage channels used by `/random_pin`.
+- `/config [key] [value]` - View/update bot settings (token hidden; Manage Server/owner only).
 - `/reload [cog]` - Reload a cog.
 - `/sync_commands` - Manually sync slash commands.
 - `/help` - Show command list.
@@ -95,6 +96,7 @@ Built with `discord.py` and slash commands.
    - `EUSL_TEAM_SLUG` controls which EUSL team to sync.
    - `PING_ROLE_ID` is optional. If unset, the bot still works but won’t role-ping.
    - Renewal reminder is disabled unless `RENEWAL_REMINDER_USER_ID` is set (personal/optional feature).
+   - You can also view/update supported settings in Discord with `/config` (Manage Server/bot owner only). The token is hidden and cannot be edited via Discord.
 
 5. **Run the bot**
    ```bash
@@ -135,4 +137,5 @@ If you deploy via GitHub (e.g. BotHosting), make sure your host uses a persisten
 ## Development notes
 
 - After changing commands/cogs, you can use `/reload <cog>` or `/sync_commands` in Discord.
+- Use `/config` to inspect/update supported non-secret settings without editing files manually.
 - The bot stores state in local JSON files in the working directory by default.
