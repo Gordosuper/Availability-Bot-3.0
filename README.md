@@ -84,6 +84,7 @@ Built with `discord.py` and slash commands.
    TOKEN=your_discord_bot_token
    PIN_CHANNEL_IDS=                         # optional legacy fallback (comma-separated channel IDs)
    EUSL_TEAM_SLUG=jersey-hockey-team          # EUSL team slug for fixtures/results
+   PING_ROLE_ID=                              # optional role ID to ping for scheduling posts/reminders
    RENEWAL_REMINDER_USER_ID=                  # optional: enables personal renewal reminders
    RENEWAL_REMINDER_DASHBOARD_URL=https://bot-hosting.net/panel
    ```
@@ -92,6 +93,7 @@ Built with `discord.py` and slash commands.
    - `TOKEN` is required.
    - `PIN_CHANNEL_IDS` is optional; pin channels can also be configured via `/pin_channel ...`.
    - `EUSL_TEAM_SLUG` controls which EUSL team to sync.
+   - `PING_ROLE_ID` is optional. If unset, the bot still works but won’t role-ping.
    - Renewal reminder is disabled unless `RENEWAL_REMINDER_USER_ID` is set (personal/optional feature).
 
 5. **Run the bot**

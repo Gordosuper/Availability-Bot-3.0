@@ -14,7 +14,7 @@ CET = ZoneInfo("Europe/Paris")
 AVAILABILITY_FILE = "availability.json"
 CONFIRMING_FILE = "confirming.json"
 DAYCAL_CONFIG_FILE = "daycal_config.json"
-ROLE_ID = 1432022759961264159  # Replace with your role ID
+ROLE_ID = os.getenv("PING_ROLE_ID")  # Optional: role ID to ping for scheduling posts
 # Message IDs recorded on events. Shared IDs (one weekly ping, one batched day
 # reminder) are only deleted once nothing else references them.
 TRACKED_MESSAGE_KEYS = (
@@ -26,12 +26,30 @@ class Scheduling(commands.Cog):
     """
     Main Cog for handling event scheduling, game confirmations, and the DayCal dashboard.
     """
+
+    def _ping_text(self, content: str = "") -> str:
+        """Prefix content with the configured role mention, if any."""
+        mention = (self.role_mention or "").strip()
+        content = (content or "").strip()
+        if mention and content:
+            return f"{mention} {content}"
+        return mention or content
+
+    async def _post_ping(self, channel, content: str, enabled: bool = True):
+        """Post an optional role-ping message, returning it (or None)."""
+        if not enabled:
+            return None
+        text = self._ping_text(content)
+        if not text:
+            return None
+        return await channel.send(text)
     def __init__(self, bot):
         self.bot = bot
         self.availability = {}
         self.confirming = {}
         self.daycal_config = {}
-        self.role_mention = f"<@&{ROLE_ID}>"
+        role_id = str(ROLE_ID).strip() if ROLE_ID else ""
+        self.role_mention = f"<@&{role_id}>" if role_id.isdigit() else ""
 
         # Rate limit handling
         self.dashboard_dirty = False
@@ -1048,7 +1066,7 @@ class Scheduling(commands.Cog):
                         if channel:
                             content = (
                                 f"⏰ **REMINDER:** The game **{event} vs {team}** starts "
-                                f"<t:{timestamp}:R> (<t:{timestamp}:f> {self.role_mention})"
+                                f"<t:{timestamp}:R> (<t:{timestamp}:f>" + (f" {self.role_mention}" if self.role_mention else "") + ")"
                             )
                             reminder = await channel.send(content)
                             game["reminder_message_id"] = reminder.id
@@ -1065,7 +1083,7 @@ class Scheduling(commands.Cog):
                 _, event, team, timestamp = games[0]
                 content = (
                     f"☀️ **DAY REMINDER:** The **{event} vs {team}** is today at "
-                    f"<t:{timestamp}:f>! {self.role_mention}"
+                    f"<t:{timestamp}:f>!" + (f" {self.role_mention}" if self.role_mention else "")
                 )
             else:
                 games = sorted(games, key=lambda g: g[3])
@@ -1073,9 +1091,9 @@ class Scheduling(commands.Cog):
                     f"• **{event} vs {team}** at <t:{timestamp}:t>"
                     for _, event, team, timestamp in games
                 )
+                mention = f" {self.role_mention}" if self.role_mention else ""
                 content = (
-                    f"☀️ **DAY REMINDER:** {len(games)} games today! "
-                    f"{self.role_mention}\n{lines}"
+                    f"☀️ **DAY REMINDER:** {len(games)} games today!{mention}\n{lines}"
                 )
             try:
                 message = await channel.send(content)
@@ -1167,7 +1185,7 @@ class Scheduling(commands.Cog):
             return
 
         if ping:
-            ping_msg = await interaction.channel.send(f"||{self.role_mention} Availability for {event} vs {name} on {formatted_date or 'no specific date'} posted! Go react!!||")
+            ping_msg = await self._post_ping(interaction.channel, f"||Availability for {event} vs {name} on {formatted_date or 'no specific date'} posted! Go react!!||", enabled=ping)
             event_data["ping_message_id"] = ping_msg.id
         else:
             event_data["ping_message_id"] = None
@@ -1211,7 +1229,7 @@ class Scheduling(commands.Cog):
         self.save_data()
         await interaction.followup.send("Weekly availability posted!", ephemeral=True)
         if ping:
-            ping_msg = await interaction.channel.send(f"{self.role_mention} Weekly availability posted! Go react!!")
+            ping_msg = await self._post_ping(interaction.channel, "Weekly availability posted! Go react!!", enabled=ping)
             for data in posted:
                 data["ping_message_id"] = ping_msg.id
             self.save_data()
@@ -1239,7 +1257,7 @@ class Scheduling(commands.Cog):
             posted.append(event_data)
         self.save_data()
         if ping:
-            ping_msg = await interaction.channel.send(f"{self.role_mention} Next week's schedule is now available!")
+            ping_msg = await self._post_ping(interaction.channel, "Next week's schedule is now available!", enabled=ping)
             for data in posted:
                 data["ping_message_id"] = ping_msg.id
             self.save_data()
@@ -1356,7 +1374,7 @@ class Scheduling(commands.Cog):
         game_id = str(uuid.uuid4())[:8]
         ping_message = None
         if ping:
-            ping_message = await channel.send(f"||{self.role_mention} Confirmation for {event} vs {team} is now available!||")
+            ping_message = await self._post_ping(channel, f"||Confirmation for {event} vs {team} is now available!||", enabled=ping)
 
         event_year = None
         if formatted_date:
@@ -1546,7 +1564,7 @@ class Scheduling(commands.Cog):
             try:
                 announcement = await interaction.channel.send(
                     f"🚨 **GAME CONFIRMED!** **{event} vs {team}** on "
-                    f"**{date_display}**! {self.role_mention}"
+                    f"**{date_display}**!" + (f" {self.role_mention}" if self.role_mention else "")
                 )
                 self._record_announcement(game_data, announcement)
                 self.save_confirming()
@@ -1754,7 +1772,7 @@ class Scheduling(commands.Cog):
             except Exception as e:
                 print(f"Error during confirmation DM process: {e}")
 
-        announcement = await interaction.channel.send(f"🚨 **GAME CONFIRMED!** **{game_data.get('event')} vs {game_data.get('team')}** on **{date_display}** at **{game_data.get('time')}**! {self.role_mention}")
+        announcement = await interaction.channel.send(self._ping_text(f"🚨 **GAME CONFIRMED!** **{game_data.get('event')} vs {game_data.get('team')}** on **{date_display}** at **{game_data.get('time')}**!"))
         self._record_announcement(game_data, announcement)
         self.save_confirming()
         await interaction.followup.send(f"✅ Game confirmed for **{date_display}**!", ephemeral=True)
@@ -1890,9 +1908,9 @@ class Scheduling(commands.Cog):
                     if data.get("ping_message_id"):
                         try:
                             ping_msg = await channel.fetch_message(data["ping_message_id"])
-                            await ping_msg.edit(content=f"{self.role_mention} {data.get('event', '')} '{data.get('name', '')}' scheduled for {data.get('date', '')}!")
+                            await ping_msg.edit(content=self._ping_text(f"{data.get('event', '')} '{data.get('name', '')}' scheduled for {data.get('date', '')}!"))
                         except: pass
-                    change_msg = await channel.send(f"{self.role_mention} **{data.get('event', '')} {data.get('name', '')}** updated! {', '.join(changes)}.")
+                    change_msg = await channel.send(self._ping_text(f"**{data.get('event', '')} {data.get('name', '')}** updated! {', '.join(changes)}."))
                     self._record_announcement(data, change_msg)
                     self.save_data()
                 lines = [f"✅ Event `{event_id}` updated."] + warnings
@@ -1950,7 +1968,7 @@ class Scheduling(commands.Cog):
                 if not data.get("silent") and ping:
                     channel = self.bot.get_channel(data["channel_id"])
                     if channel:
-                        change_msg = await channel.send(f"{self.role_mention} **{data.get('event', '')} vs {data.get('team', '')}** changed! {', '.join(changes)}.")
+                        change_msg = await channel.send(self._ping_text(f"**{data.get('event', '')} vs {data.get('team', '')}** changed! {', '.join(changes)}."))
                         self._record_announcement(data, change_msg)
                         self.save_confirming()
                 lines = [f"✅ Game `{event_id}` updated."] + warnings
