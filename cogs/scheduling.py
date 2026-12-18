@@ -14,12 +14,14 @@ CET = ZoneInfo("Europe/Paris")
 AVAILABILITY_FILE = "availability.json"
 CONFIRMING_FILE = "confirming.json"
 DAYCAL_CONFIG_FILE = "daycal_config.json"
+DAY_REMINDERS_FILE = "day_reminders.json"
 ROLE_ID = os.getenv("PING_ROLE_ID")  # Optional: role ID to ping for scheduling posts
-# Message IDs recorded on events. Shared IDs (one weekly ping, one batched day
-# reminder) are only deleted once nothing else references them.
+# Message IDs recorded on events. Shared IDs (e.g. one weekly ping) are only
+# deleted once nothing else references them. Day reminders are managed by the
+# dedicated day_reminders registry so they can outlive individual games.
 TRACKED_MESSAGE_KEYS = (
     "message_id", "ping_message_id", "reminder_message_id",
-    "day_reminder_message_id", "announcement_message_ids",
+    "announcement_message_ids",
 )
 
 class Scheduling(commands.Cog):
@@ -48,6 +50,8 @@ class Scheduling(commands.Cog):
         self.availability = {}
         self.confirming = {}
         self.daycal_config = {}
+        self.day_reminders = {}
+        self.set_env_reminder_channel(os.getenv("REMINDER_CHANNEL_ID"))
         role_id = str(ROLE_ID).strip() if ROLE_ID else ""
         self.role_mention = f"<@&{role_id}>" if role_id.isdigit() else ""
 
@@ -72,6 +76,8 @@ class Scheduling(commands.Cog):
         self.load_data()
         self.load_confirming()
         self.load_daycal_config()
+        self.load_day_reminders()
+        self._migrate_legacy_day_reminders()
 
         # Start tasks
         self.check_reminders.start()
@@ -153,6 +159,26 @@ class Scheduling(commands.Cog):
         with open(DAYCAL_CONFIG_FILE, "w") as f:
             json.dump(self.daycal_config, f, indent=4)
 
+    # Load the per-day batched reminder messages. Keys are "YYYY-MM-DD:channel_id".
+    def load_day_reminders(self):
+        try:
+            with open(DAY_REMINDERS_FILE, "r") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                raise ValueError("expected an object")
+            data = {key: entry for key, entry in data.items() if isinstance(entry, dict)}
+            for entry in data.values():
+                if not isinstance(entry.get("games"), dict):
+                    entry["games"] = {}
+            self.day_reminders = data
+        except (FileNotFoundError, json.JSONDecodeError, ValueError, OSError):
+            self.day_reminders = {}
+            self.save_day_reminders()
+
+    def save_day_reminders(self):
+        with open(DAY_REMINDERS_FILE, "w") as f:
+            json.dump(self.day_reminders, f, indent=4)
+
     # ---------- tracked messages ----------
     def _tracked_message_ids(self, entry, message_key=None):
         ids = set()
@@ -181,6 +207,343 @@ class Scheduling(commands.Cog):
             ids = [ids]
         ids.append(message.id)
         entry["announcement_message_ids"] = ids
+
+    # ---------- day reminders ----------
+    def _day_reminder_key(self, day, channel_id):
+        return f"{day.isoformat()}:{channel_id}"
+
+    def _game_start_datetime(self, game):
+        """Return the game's start as an aware CET datetime, if fully specified."""
+        day = self._stored_event_date(game)
+        time_str = game.get("time")
+        if not day or not time_str:
+            return None
+        try:
+            game_time = datetime.strptime(time_str, "%H:%M").time()
+        except (TypeError, ValueError):
+            return None
+        return datetime.combine(day, game_time).replace(tzinfo=CET)
+
+    def _snapshot_from_game(self, game):
+        """Store what the reminder shows so it survives game cleanup/cancellation."""
+        start = self._game_start_datetime(game)
+        if start is None:
+            return None
+        return {
+            "event": game.get("event", "Game"),
+            "team": game.get("team", "Unknown"),
+            "timestamp": int(start.timestamp()),
+            "cancelled": False,
+        }
+
+    def _game_guild_id(self, game):
+        stored_guild_id = game.get("guild_id")
+        if stored_guild_id:
+            try:
+                return int(stored_guild_id)
+            except (TypeError, ValueError):
+                pass
+        channel_id = game.get("channel_id")
+        channel = self.bot.get_channel(channel_id) if channel_id else None
+        guild = getattr(channel, "guild", None)
+        return guild.id if guild else None
+
+    def set_env_reminder_channel(self, value):
+        """Set the bot-wide fallback channel used by /config and startup."""
+        raw = str(value).strip() if value else ""
+        self.env_reminder_channel_id = int(raw) if raw.isdigit() else None
+
+    def _resolve_reminder_channel(self, game, guild_id=None):
+        """Prefer REMINDER_CHANNEL_ID, then the game's own channel."""
+        fallback_id = game.get("channel_id")
+        env_id = getattr(self, "env_reminder_channel_id", None)
+        for channel_id in (env_id, fallback_id):
+            if not channel_id:
+                continue
+            try:
+                channel = self.bot.get_channel(int(channel_id))
+            except (TypeError, ValueError):
+                continue
+            if channel is None:
+                continue
+            channel_guild = getattr(channel, "guild", None)
+            if guild_id and channel_guild and channel_guild.id != guild_id:
+                # A single env channel must not receive other servers' reminders.
+                continue
+            return channel
+        return None
+
+    def _migrate_legacy_day_reminders(self):
+        """Fold old per-game day_reminder_message_id values into the registry."""
+        grouped = {}
+        for game_id, game in self.confirming.items():
+            message_id = game.get("day_reminder_message_id")
+            if not message_id:
+                continue
+            day = self._stored_event_date(game)
+            channel_id = game.get("channel_id")
+            if not day or not channel_id:
+                continue
+            try:
+                message_id = int(message_id)
+            except (TypeError, ValueError):
+                continue
+            grouped.setdefault((day.isoformat(), channel_id, message_id), []).append(
+                (game_id, game)
+            )
+
+        if not grouped:
+            return
+        for (date_iso, channel_id, message_id), games in grouped.items():
+            key = self._day_reminder_key(date.fromisoformat(date_iso), channel_id)
+            entry = self.day_reminders.setdefault(key, {
+                "date": date_iso,
+                "channel_id": channel_id,
+                "message_id": message_id,
+                "games": {},
+            })
+            if not entry.get("message_id"):
+                entry["message_id"] = message_id
+            for game_id, game in games:
+                snapshot = self._snapshot_from_game(game)
+                if snapshot and game_id not in entry["games"]:
+                    entry["games"][game_id] = snapshot
+        self.save_day_reminders()
+
+    def _find_day_reminder(self, game_id):
+        for key, entry in list(self.day_reminders.items()):
+            if game_id in (entry.get("games") or {}):
+                return key, entry
+        return None, None
+
+    def _build_day_reminder_content(self, entry):
+        active = []
+        cancelled = []
+        for snapshot in (entry.get("games") or {}).values():
+            if not isinstance(snapshot, dict):
+                continue
+            timestamp = snapshot.get("timestamp")
+            if timestamp is None:
+                continue
+            item = (
+                int(timestamp),
+                snapshot.get("event", "Game"),
+                snapshot.get("team", "Unknown"),
+            )
+            (cancelled if snapshot.get("cancelled") else active).append(item)
+
+        if not active and not cancelled:
+            return None
+        active.sort()
+        cancelled.sort()
+        mention = f" {self.role_mention}" if self.role_mention else ""
+
+        if active and not cancelled:
+            if len(active) == 1:
+                timestamp, event, team = active[0]
+                return (
+                    f"☀️ **DAY REMINDER:** The **{event} vs {team}** is today at "
+                    f"<t:{timestamp}:f>!{mention}"
+                )
+            lines = "\n".join(
+                f"• **{event} vs {team}** at <t:{timestamp}:t>"
+                for timestamp, event, team in active
+            )
+            return f"☀️ **DAY REMINDER:** {len(active)} games today!{mention}\n{lines}"
+
+        lines = [
+            f"• **{event} vs {team}** at <t:{timestamp}:t>"
+            for timestamp, event, team in active
+        ]
+        lines.extend(
+            f"• ~~**{event} vs {team}** at <t:{timestamp}:t>~~ (cancelled)"
+            for timestamp, event, team in cancelled
+        )
+        if active:
+            label = "game" if len(active) == 1 else "games"
+            header = f"☀️ **DAY REMINDER:** {len(active)} {label} today!{mention}"
+        else:
+            header = f"☀️ **DAY REMINDER:** All games cancelled{mention}"
+        return header + "\n" + "\n".join(lines)
+
+    async def _sync_day_reminder_message(self, key, entry):
+        """Send or edit the batched reminder, or remove it when nothing is left."""
+        content = self._build_day_reminder_content(entry)
+        channel_id = entry.get("channel_id")
+        channel = self.bot.get_channel(channel_id) if channel_id else None
+
+        if content is None:
+            if channel and entry.get("message_id"):
+                try:
+                    message = await channel.fetch_message(int(entry["message_id"]))
+                    await message.delete()
+                except (discord.NotFound, ValueError):
+                    pass
+                except (discord.Forbidden, discord.HTTPException) as e:
+                    print(f"⚠️ Could not delete day reminder {entry['message_id']}: {e}")
+            self.day_reminders.pop(key, None)
+            self.save_day_reminders()
+            return True
+
+        if channel is None:
+            return False
+
+        message_id = entry.get("message_id")
+        if message_id:
+            try:
+                message = await channel.fetch_message(int(message_id))
+                # Edits keep the mention visible without pinging the role again.
+                await message.edit(
+                    content=content,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                self.save_day_reminders()
+                return True
+            except (discord.NotFound, ValueError):
+                entry["message_id"] = None
+            except (discord.Forbidden, discord.HTTPException) as e:
+                print(f"⚠️ Could not edit day reminder {message_id}: {e}")
+                self.save_day_reminders()
+                return False
+
+        try:
+            message = await channel.send(content)
+        except (discord.Forbidden, discord.HTTPException) as e:
+            print(f"⚠️ Could not send day reminder in channel {channel_id}: {e}")
+            self.save_day_reminders()
+            return False
+        entry["message_id"] = message.id
+        for game_id in (entry.get("games") or {}):
+            game = self.confirming.get(game_id)
+            if game is not None:
+                game["day_reminder_message_id"] = message.id
+        self.save_confirming()
+        self.save_day_reminders()
+        return True
+
+    async def _ensure_day_reminder(self, game_id, now=None, guild_id=None):
+        """Create/update the day-of reminder for a confirmed game happening today."""
+        game = self.confirming.get(game_id)
+        if not game or not game.get("confirmed"):
+            return False
+        now = now or datetime.now(CET)
+        start = self._game_start_datetime(game)
+        snapshot = self._snapshot_from_game(game)
+        if start is None or snapshot is None:
+            return False
+        # Day reminders are a day-of thing, and editing shouldn't ping for a game
+        # that has already started or is about to start.
+        if start.date() != now.date() or now.hour < 10 or start <= now:
+            return False
+
+        if guild_id is None:
+            guild_id = self._game_guild_id(game)
+        channel = self._resolve_reminder_channel(game, guild_id)
+        if channel is None:
+            return False
+
+        key = self._day_reminder_key(start.date(), channel.id)
+        entry = self.day_reminders.get(key)
+        if entry is None:
+            entry = {
+                "date": start.date().isoformat(),
+                "channel_id": channel.id,
+                "message_id": None,
+                "games": {},
+            }
+            self.day_reminders[key] = entry
+
+        entry.setdefault("games", {})[game_id] = snapshot
+        self.save_day_reminders()
+        ok = await self._sync_day_reminder_message(key, entry)
+        if ok:
+            game["reminded_day_of"] = True
+            game["day_reminder_message_id"] = entry.get("message_id")
+            self.save_confirming()
+        return ok
+
+    async def _refresh_day_reminder_for_game(self, game_id):
+        """Push an edited game's new details into its existing day reminder."""
+        key, entry = self._find_day_reminder(game_id)
+        if entry is None:
+            return False
+        game = self.confirming.get(game_id)
+        if game is not None:
+            snapshot = self._snapshot_from_game(game)
+            if snapshot:
+                snapshot["cancelled"] = entry["games"][game_id].get("cancelled", False)
+                entry["games"][game_id] = snapshot
+                game["day_reminder_message_id"] = entry.get("message_id")
+                self.save_confirming()
+        self.save_day_reminders()
+        return await self._sync_day_reminder_message(key, entry)
+
+    async def _cancel_game_in_day_reminders(self, game_id, game=None):
+        """Keep a cancelled game in the reminder as struck-through text."""
+        key, entry = self._find_day_reminder(game_id)
+        if entry is None:
+            return False
+        snapshot = entry["games"].get(game_id)
+        if snapshot is None and game is not None:
+            snapshot = self._snapshot_from_game(game)
+        if snapshot is None:
+            snapshot = {"event": "Game", "team": "Unknown", "timestamp": None}
+        snapshot["cancelled"] = True
+        entry["games"][game_id] = snapshot
+        self.save_day_reminders()
+        return await self._sync_day_reminder_message(key, entry)
+
+    async def _remove_game_from_day_reminders(self, game_id):
+        """Drop a game from its reminder (used when it moves to another day)."""
+        key, entry = self._find_day_reminder(game_id)
+        if entry is None:
+            return False
+        entry["games"].pop(game_id, None)
+        game = self.confirming.get(game_id)
+        if game is not None:
+            game["day_reminder_message_id"] = None
+            game["reminded_day_of"] = False
+            self.save_confirming()
+        self.save_day_reminders()
+        return await self._sync_day_reminder_message(key, entry)
+
+    async def _cleanup_expired_day_reminders(self, now=None):
+        """Delete reminders once the day they cover has passed (midnight CET)."""
+        now = now or datetime.now(CET)
+        changed_games = False
+        changed_reminders = False
+        for key, entry in list(self.day_reminders.items()):
+            try:
+                reminder_day = datetime.strptime(entry["date"], "%Y-%m-%d").date()
+            except (KeyError, TypeError, ValueError):
+                self.day_reminders.pop(key, None)
+                changed_reminders = True
+                continue
+            if reminder_day >= now.date():
+                continue
+
+            channel = self.bot.get_channel(entry.get("channel_id"))
+            if channel and entry.get("message_id"):
+                try:
+                    message = await channel.fetch_message(int(entry["message_id"]))
+                    await message.delete()
+                except (discord.NotFound, ValueError):
+                    pass
+                except (discord.Forbidden, discord.HTTPException) as e:
+                    print(f"⚠️ Could not delete expired day reminder {entry['message_id']}: {e}")
+            for game_id in (entry.get("games") or {}):
+                game = self.confirming.get(game_id)
+                if game and game.get("day_reminder_message_id") == entry.get("message_id"):
+                    game["day_reminder_message_id"] = None
+                    game["reminded_day_of"] = False
+                    changed_games = True
+            self.day_reminders.pop(key, None)
+            changed_reminders = True
+
+        if changed_games:
+            self.save_confirming()
+        if changed_reminders:
+            self.save_day_reminders()
 
     async def _delete_tracked_messages(self, entry, counts, channel_id=None, message_key=None):
         """Delete an event's messages, leaving shared ones until the last use.
@@ -1025,22 +1388,18 @@ class Scheduling(commands.Cog):
         if not self.bot.is_ready():
             return
         now = datetime.now(CET)
-        # Day-of reminders are grouped per channel so several games on the same
-        # day produce a single message (and a single role ping).
-        day_reminders = {}
+        await self._cleanup_expired_day_reminders(now)
         changed = False
 
         for game_id, game in list(self.confirming.items()):
             if not game.get("confirmed") or game.get("reminded"):
                 continue
-            date_str = game.get("date")
-            time_str = game.get("time")
-            if not date_str or not time_str:
+            if not game.get("date") or not game.get("time"):
                 continue
             try:
-                game_date = self.parse_date_input(date_str).date()
-                game_time = datetime.strptime(time_str, "%H:%M").time()
-                game_dt = datetime.combine(game_date, game_time).replace(tzinfo=CET)
+                game_dt = self._game_start_datetime(game)
+                if game_dt is None:
+                    continue
                 diff = game_dt - now
                 # Discord renders these in each viewer's language and timezone,
                 # and the relative form keeps counting down on its own.
@@ -1048,16 +1407,18 @@ class Scheduling(commands.Cog):
                 event = game.get("event", "Game")
                 team = game.get("team", "Unknown")
 
-                # Day-of reminder (10 AM)
-                if not game.get("reminded_day_of") and game_date == now.date() and now.hour >= 10:
-                    if diff > timedelta(minutes=30):
-                        channel_id = game.get("channel_id")
-                        if channel_id:
-                            day_reminders.setdefault(channel_id, []).append(
-                                (game_id, event, team, timestamp)
-                            )
-                    game["reminded_day_of"] = True
-                    changed = True
+                # Day-of reminder (10 AM). The batched message is tracked in
+                # day_reminders.json so later changes can edit it in place.
+                if (
+                    game_dt.date() == now.date()
+                    and now.hour >= 10
+                    and diff > timedelta(minutes=30)
+                    and (
+                        not game.get("reminded_day_of")
+                        or self._find_day_reminder(game_id)[1] is None
+                    )
+                ):
+                    await self._ensure_day_reminder(game_id, now=now)
 
                 if timedelta(minutes=0) < diff <= timedelta(minutes=30):
                     channel_id = game.get("channel_id")
@@ -1074,36 +1435,6 @@ class Scheduling(commands.Cog):
                             changed = True
             except Exception as e:
                 print(f"Error checking reminder for game {game_id}: {e}")
-
-        for channel_id, games in day_reminders.items():
-            channel = self.bot.get_channel(channel_id)
-            if channel is None:
-                continue
-            if len(games) == 1:
-                _, event, team, timestamp = games[0]
-                content = (
-                    f"☀️ **DAY REMINDER:** The **{event} vs {team}** is today at "
-                    f"<t:{timestamp}:f>!" + (f" {self.role_mention}" if self.role_mention else "")
-                )
-            else:
-                games = sorted(games, key=lambda g: g[3])
-                lines = "\n".join(
-                    f"• **{event} vs {team}** at <t:{timestamp}:t>"
-                    for _, event, team, timestamp in games
-                )
-                mention = f" {self.role_mention}" if self.role_mention else ""
-                content = (
-                    f"☀️ **DAY REMINDER:** {len(games)} games today!{mention}\n{lines}"
-                )
-            try:
-                message = await channel.send(content)
-            except Exception as e:
-                print(f"Failed to send day reminder in channel {channel_id}: {e}")
-                continue
-            for game_id, *_ in games:
-                if game_id in self.confirming:
-                    self.confirming[game_id]["day_reminder_message_id"] = message.id
-                    changed = True
 
         if changed:
             self.save_confirming()
@@ -1393,6 +1724,7 @@ class Scheduling(commands.Cog):
             "manual": manual or {},
             "date": formatted_date, "time": formatted_time, "year": event_year,
             "channel_id": channel.id,
+            "guild_id": getattr(getattr(channel, "guild", None), "id", None),
             "creator_id": creator_id, "notified": False
         }
         self.save_confirming()
@@ -1533,13 +1865,15 @@ class Scheduling(commands.Cog):
             "time": formatted_time,
             "year": parsed_date.year,
             "channel_id": interaction.channel.id,
+            "guild_id": interaction.guild.id,
             "creator_id": interaction.user.id,
             "notified": True,
             "confirmed": True,
             "silent": True,
         }
 
-        # Don't fire reminders for a game that is already happening today/soon.
+        # Don't fire the 30-minute reminder for a game already starting soon.
+        # The day reminder is handled by the registry so it can keep updating.
         if formatted_time:
             try:
                 game_dt = datetime.combine(
@@ -1551,11 +1885,11 @@ class Scheduling(commands.Cog):
                     game_data["reminded_day_of"] = True
             except ValueError:
                 pass
-        if parsed_date.date() == now.date() and now.hour >= 10:
-            game_data["reminded_day_of"] = True
 
         self.confirming[game_id] = game_data
         self.save_confirming()
+        if not game_data.get("reminded"):
+            await self._ensure_day_reminder(game_id, now=now, guild_id=interaction.guild.id)
 
         date_display = f"{parsed_date.strftime('%A')} ({formatted_date})"
         if parsed_date.date() == now.date():
@@ -1719,17 +2053,14 @@ class Scheduling(commands.Cog):
         game_data = self.confirming[game_id]
         game_data["confirmed"] = True
 
-        # If confirmed today after 10 AM, skip the day-of reminder to avoid spam
-        try:
-            now = datetime.now(CET)
-            if game_data.get("date"):
-                game_date = self.parse_date_input(game_data["date"]).date()
-                if game_date == now.date() and now.hour >= 10:
-                    game_data["reminded_day_of"] = True
-        except Exception:
-            pass
-
         self.save_confirming()
+        # Confirming a same-day game after the reminder went out should add it
+        # to the existing message instead of silently suppressing it.
+        await self._ensure_day_reminder(
+            game_id,
+            now=datetime.now(CET),
+            guild_id=interaction.guild.id if interaction.guild else None,
+        )
 
         # Prepare display date with Day Name
         date_display = game_data.get('date')
@@ -1801,6 +2132,8 @@ class Scheduling(commands.Cog):
         # Check Confirming
         if event_id in self.confirming:
             data = self.confirming[event_id]
+            # Keep a visible cancellation note if the day reminder is already out.
+            await self._cancel_game_in_day_reminders(event_id, data)
             await self._delete_tracked_messages(
                 data, self._message_reference_counts(),
                 channel_id=data.get("channel_id"),
@@ -1830,6 +2163,7 @@ class Scheduling(commands.Cog):
                          available: str = None, maybe: str = None, unavailable: str = None,
                          ping: bool = True):
         await interaction.response.defer(ephemeral = True)
+        old_day = self._stored_event_date(self.confirming[event_id]) if event_id in self.confirming else None
         formatted_date = None
         formatted_year = None
         if date:
@@ -1965,6 +2299,22 @@ class Scheduling(commands.Cog):
 
             if changes:
                 self.save_confirming()
+                new_day = self._stored_event_date(data)
+                if new_day and old_day != new_day:
+                    # The game moved to another day: take it off the old reminder
+                    # and let the usual day-of logic create it on the new day.
+                    await self._remove_game_from_day_reminders(event_id)
+                    await self._ensure_day_reminder(
+                        event_id,
+                        guild_id=interaction.guild.id if interaction.guild else None,
+                    )
+                else:
+                    await self._refresh_day_reminder_for_game(event_id)
+                    if self._find_day_reminder(event_id)[1] is None:
+                        await self._ensure_day_reminder(
+                            event_id,
+                            guild_id=interaction.guild.id if interaction.guild else None,
+                        )
                 if data.get("message_id"):
                     await self.update_message(data["message_id"])
                 # Silent (manually added) games and ping=False don't post public pings.
@@ -1987,11 +2337,16 @@ class Scheduling(commands.Cog):
 
     @app_commands.command(name="clear_all", description="Clear all data.")
     async def clear_all(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
         self.availability.clear()
         self.confirming.clear()
+        for key, entry in list(self.day_reminders.items()):
+            empty_entry = dict(entry)
+            empty_entry["games"] = {}
+            await self._sync_day_reminder_message(key, empty_entry)
         self.save_data()
         self.save_confirming()
-        await interaction.response.send_message("All data cleared.", ephemeral=True)
+        await interaction.followup.send("All data cleared.", ephemeral=True)
 
     @app_commands.command(name="debug_daycal_test", description="Simulate a day change to test auto-update.")
     async def debug_daycal_test(self, interaction: discord.Interaction):

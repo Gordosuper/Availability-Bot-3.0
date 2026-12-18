@@ -9,6 +9,7 @@ from discord.ext import commands
 MANAGED_ENV_KEYS = [
     "EUSL_TEAM_SLUG",
     "PING_ROLE_ID",
+    "REMINDER_CHANNEL_ID",
     "PIN_CHANNEL_IDS",
     "RENEWAL_REMINDER_USER_ID",
     "RENEWAL_REMINDER_DASHBOARD_URL",
@@ -19,6 +20,7 @@ SENSITIVE_KEYS = {"TOKEN"}
 DESCRIPTIONS = {
     "EUSL_TEAM_SLUG": "EUSL team slug used by /fixtures and /results.",
     "PING_ROLE_ID": "Role ID to ping for scheduling posts/reminders (empty = no pings).",
+    "REMINDER_CHANNEL_ID": "Channel for day reminders (empty = use each game's channel).",
     "PIN_CHANNEL_IDS": "Legacy comma-separated channel IDs for /random_pin fallback.",
     "RENEWAL_REMINDER_USER_ID": "Discord user ID for renewal reminders (empty = disabled).",
     "RENEWAL_REMINDER_DASHBOARD_URL": "Dashboard URL used in renewal reminder messages.",
@@ -140,6 +142,14 @@ class Config(commands.Cog):
             else:
                 note = "Saved to .env. Scheduling cog not loaded; restart to apply."
 
+        elif key == "REMINDER_CHANNEL_ID":
+            scheduling = self.bot.get_cog("Scheduling")
+            if scheduling is not None:
+                scheduling.set_env_reminder_channel(value)
+                note = "Applied now for future day reminders."
+            else:
+                note = "Saved to .env. Scheduling cog not loaded; restart to apply."
+
         elif key == "PIN_CHANNEL_IDS":
             # Fun cog reads env on use; no runtime object to update.
             note = "Saved to .env. Takes effect on next /random_pin use."
@@ -181,6 +191,7 @@ class Config(commands.Cog):
         key=[
             app_commands.Choice(name="EUSL_TEAM_SLUG", value="EUSL_TEAM_SLUG"),
             app_commands.Choice(name="PING_ROLE_ID", value="PING_ROLE_ID"),
+            app_commands.Choice(name="REMINDER_CHANNEL_ID", value="REMINDER_CHANNEL_ID"),
             app_commands.Choice(name="PIN_CHANNEL_IDS", value="PIN_CHANNEL_IDS"),
             app_commands.Choice(name="RENEWAL_REMINDER_USER_ID", value="RENEWAL_REMINDER_USER_ID"),
             app_commands.Choice(name="RENEWAL_REMINDER_DASHBOARD_URL", value="RENEWAL_REMINDER_DASHBOARD_URL"),
@@ -250,7 +261,7 @@ class Config(commands.Cog):
         new_value = "" if value.strip() == "-" else value.strip()
 
         # Basic validation
-        if env_key in {"PING_ROLE_ID", "RENEWAL_REMINDER_USER_ID"} and new_value and not new_value.isdigit():
+        if env_key in {"PING_ROLE_ID", "REMINDER_CHANNEL_ID", "RENEWAL_REMINDER_USER_ID"} and new_value and not new_value.isdigit():
             await interaction.response.send_message(f"❌ `{env_key}` must be a numeric Discord ID (or `-` to clear).", ephemeral=True)
             return
         if env_key == "PIN_CHANNEL_IDS" and new_value:
